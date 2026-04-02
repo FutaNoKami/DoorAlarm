@@ -1,0 +1,181 @@
+#include <FS.h>
+#include <SD.h>
+#include <SPI.h>
+#include <driver/i2s.h>
+#include "esp_sleep.h"
+
+#define REED_PIN 27
+#define SD_CS 5
+#define BUZZER_PIN 32
+#define I2S_DOUT 22
+#define I2S_BCLK 26
+#define I2S_LRC 25
+
+float volume = 0.95;
+float gain = 1.9;
+
+const unsigned long AUDIO2_DELAY = 30000;
+const unsigned long BUZZER_DELAY = 60000;
+const unsigned long DOOR_CLOSE_DEBOUNCE = 3000;
+const unsigned long AUDIO2_REPEAT_GAP = 6000;
+
+bool audio1Ready = true;
+bool buzzerActive = false;
+
+unsigned long doorOpenTime = 0;
+unsigned long lastAudio2Time = 0;
+
+// Failsafe tracking
+bool lastDoorState = HIGH;
+
+// === I2S Config ===
+i2s_config_t i2s_config = {
+  .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+  .sample_rate = 48000,
+  .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+  .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+  .communication_format = I2S_COMM_FORMAT_I2S_MSB,
+  .intr_alloc_flags = 0,
+  .dma_buf_count = 8,
+  .dma_buf_len = 1024,
+  .use_apll = true,
+  .tx_desc_auto_clear = true,
+  .fixed_mclk = 0
+};
+
+i2s_pin_config_t pin_config = {
+  .bck_io_num = I2S_BCLK,
+  .ws_io_num = I2S_LRC,
+  .data_out_num = I2S_DOUT,
+  .data_in_num = I2S_PIN_NO_CHANGE
+};
+
+// === SD Card Listing ===
+void listFiles() {
+  Serial.println("Listing SD card contents:");
+  File root = SD.open("/");
+  File file = root.openNextFile();
+  while (file) {
+    Serial.println(file.name());
+    file = root.openNextFile();
+  }
+}
+
+// === Play WAV ===
+void playAudioFile(const char* path) {
+  if (!SD.exists(path)) return;
+
+  File file = SD.open(path);
+  if (!file) return;
+
+  file.seek(44);
+  const int bufferSize = 1024;
+  uint8_t buffer[bufferSize];
+
+  while (file.available()) {
+    int bytesRead = file.read(buffer, bufferSize);
+    for (int i = 0; i < bytesRead; i += 2) {
+      int16_t sample = buffer[i] | (buffer[i + 1] << 8);
+      float amplified = sample * volume * gain;
+      sample = (int16_t)constrain(amplified, -32768, 32767);
+      buffer[i] = sample & 0xFF;
+      buffer[i + 1] = (sample >> 8) & 0xFF;
+    }
+    size_t bytesWritten;
+    i2s_write(I2S_NUM_0, buffer, bytesRead, &bytesWritten, portMAX_DELAY);
+  }
+  file.close();
+}
+
+// === Setup ===
+void setup() {
+  Serial.begin(115200);
+  pinMode(REED_PIN, INPUT_PULLUP);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  pinMode(SD_CS, OUTPUT);
+  digitalWrite(SD_CS, HIGH);
+  SPI.begin(18, 19, 23, SD_CS);
+
+  if (!SD.begin(SD_CS)) {
+    Serial.println("SD init failed");
+    return;
+  }
+
+  listFiles();
+
+  i2s_driver_install(I2S_NUM_0, &i2s_config, 0, NULL);
+  i2s_set_pin(I2S_NUM_0, &pin_config);
+
+  int doorState = digitalRead(REED_PIN);
+
+  if (doorState == HIGH) {
+    Serial.println("Door closed, entering deep sleep...");
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)REED_PIN, 0);
+    esp_deep_sleep_start();
+  }
+
+  doorOpenTime = millis();
+}
+
+// === Loop ===
+void loop() {
+  unsigned long now = millis();
+  bool doorState = digitalRead(REED_PIN);
+
+  // Failsafe: detect new open event
+  if (doorState == LOW && lastDoorState == HIGH) {
+    audio1Ready = true;
+  }
+
+  // Audio1 + buzzer pulse
+  if (doorState == LOW && audio1Ready) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(80);
+    digitalWrite(BUZZER_PIN, LOW);
+
+    playAudioFile("/audio.wav");
+
+    audio1Ready = false;
+    doorOpenTime = now;
+    lastAudio2Time = now;
+  }
+
+  // Audio2 repeat
+  if (doorState == LOW && (now - doorOpenTime >= AUDIO2_DELAY)) {
+    if (now - lastAudio2Time >= AUDIO2_REPEAT_GAP) {
+      playAudioFile("/audio2.wav");
+      lastAudio2Time = now;
+    }
+  }
+
+  // Buzzer after 60s
+  if (doorState == LOW && (now - doorOpenTime >= BUZZER_DELAY)) {
+    digitalWrite(BUZZER_PIN, HIGH);
+  } else {
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+
+  // Door closed debounce → Audio3 + sleep
+  static unsigned long doorCloseStart = 0;
+
+  if (doorState == HIGH) {
+    if (doorCloseStart == 0) doorCloseStart = now;
+
+    if ((now - doorCloseStart) >= DOOR_CLOSE_DEBOUNCE) {
+      playAudioFile("/audio3.wav");
+
+      audio1Ready = true;
+      doorCloseStart = 0;
+
+      Serial.println("Door closed, entering deep sleep...");
+      esp_sleep_enable_ext0_wakeup((gpio_num_t)REED_PIN, 0);
+      esp_deep_sleep_start();
+    }
+  } else {
+    doorCloseStart = 0;
+  }
+
+  lastDoorState = doorState;
+}
